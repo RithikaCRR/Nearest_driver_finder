@@ -2,6 +2,7 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
+  base: '/Nearest_driver_finder/',
   plugins: [react()],
   server: {
     port: 5173,
