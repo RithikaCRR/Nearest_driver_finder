@@ -3,7 +3,7 @@
 **Team 6 (SNIST Y24 Phase 2 Project):**
 - **Manjunath Reddy Dhanireddy** (`24311A05GW`)
 - **Cheruku Rithika** (`24311A05U6`)
-- **Peddi Suraj** (`24311A66E9`)
+- **Suraj Peddi** (`24311A66E9`)
 
 ![NearestPlaceFinder Live Dispatch UI](docs/screenshot.png)
 
