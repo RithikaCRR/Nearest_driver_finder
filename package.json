@@ -1,0 +1,26 @@
+{
+  "name": "nearest-driver-finder",
+  "version": "1.0.0",
+  "description": "Rapido/Uber-style nearest-driver dispatch engine using a grid-based spatial index vs. naive linear scan",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server/index.js",
+    "build": "npm --prefix client run build",
+    "build:all": "npm --prefix client install && npm --prefix client run build",
+    "benchmark": "node src/benchmark/runBenchmark.js",
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "spatial-index",
+    "grid-index",
+    "knn",
+    "nearest-neighbor",
+    "dispatch"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.3.0"
+  }
+}

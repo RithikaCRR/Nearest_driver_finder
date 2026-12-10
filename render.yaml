@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: nearest-driver-finder
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build:all
+    startCommand: npm start
