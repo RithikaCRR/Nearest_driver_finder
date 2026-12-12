@@ -116,6 +116,14 @@ export function createApiRouter(store) {
     }
   });
 
+  router.post('/drivers/reset-availability', async (_req, res, next) => {
+    try {
+      return res.json(await store.resetAllAvailable());
+    } catch (err) {
+      return next(err);
+    }
+  });
+
   router.post('/drivers/seed', async (req, res, next) => {
     try {
       const {

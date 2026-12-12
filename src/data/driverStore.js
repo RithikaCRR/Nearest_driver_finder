@@ -163,6 +163,19 @@ export class DriverStore {
     return this.gridIndex.getDriver(id);
   }
 
+  async resetAllAvailable() {
+    let resetCount = 0;
+    for (const driver of this.linearIndex.getAllDrivers()) {
+      if (!driver.available) {
+        this.linearIndex.setAvailability(driver.id, true);
+        this.gridIndex.setAvailability(driver.id, true);
+        resetCount += 1;
+      }
+    }
+    if (resetCount > 0) await this.persist();
+    return { resetCount, status: this.getStatus() };
+  }
+
   async removeDriver(id) {
     const removedGrid = this.gridIndex.remove(id);
     const removedLinear = this.linearIndex.remove(id);

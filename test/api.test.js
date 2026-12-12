@@ -157,3 +157,23 @@ test('API end-to-end flow: health, match, add, move, availability, delete, resee
   });
   assert.equal(badRes.status, 400);
 });
+
+test('POST /drivers/reset-availability sets all busy drivers to available', async (t) => {
+  const ctx = await startTestServer();
+  t.after(ctx.cleanup);
+
+  const { drivers } = ctx.store.listDrivers({ limit: 100 });
+  for (const d of drivers.slice(0, 40)) await ctx.store.updateDriverAvailability(d.id, false);
+  const before = ctx.store.getStatus();
+  const busyBefore = before.totalDrivers - before.availableDrivers;
+  assert.ok(busyBefore >= 40);
+
+  const res = await fetch(`${ctx.baseUrl}/drivers/reset-availability`, { method: 'POST' });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.resetCount, busyBefore);
+  assert.equal(body.status.availableDrivers, before.totalDrivers);
+
+  const again = await (await fetch(`${ctx.baseUrl}/drivers/reset-availability`, { method: 'POST' })).json();
+  assert.equal(again.resetCount, 0);
+});

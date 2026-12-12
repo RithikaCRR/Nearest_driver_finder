@@ -1,56 +1,59 @@
 import React from 'react';
+import { fmtMs, fmtNum } from '../utils.js';
 
-export default function QueryTelemetryCard({ matchResult }) {
+export default function QueryTelemetryCard({ matchResult, loading }) {
   if (!matchResult) {
     return (
-      <div className="card">
-        <h2>Query Telemetry</h2>
-        <p className="driver-meta">Click on the city map or click Find Nearest Drivers to run a query.</p>
-      </div>
+      <section className="card telemetry">
+        <div className="section-title"><span><span className="eyebrow">Performance</span><h2>Query telemetry</h2></span></div>
+        {loading ? <div className="skeleton" style={{ height: 120 }} /> : <p className="muted">Run a query to compare the grid index with a linear scan.</p>}
+      </section>
     );
   }
 
   const { gridStats, linearStats, comparison, cellCoords, cellSize } = matchResult;
-  const scannedPct = gridStats.totalDrivers
-    ? ((gridStats.candidatesEvaluated / gridStats.totalDrivers) * 100).toFixed(2)
-    : '0';
+  const pct = gridStats.totalDrivers ? (gridStats.candidatesEvaluated / gridStats.totalDrivers) * 100 : 0;
+  const gridWidth = linearStats ? Math.max(2, Math.min(100, (gridStats.durationMs / linearStats.durationMs) * 100)) : 0;
 
   return (
-    <div className="card">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-        <h2 style={{ margin: 0 }}>Query Telemetry</h2>
-        {comparison?.exactMatch && <span className="badge-ok">100% Exact Parity</span>}
+    <section className="card telemetry" aria-label="Query telemetry">
+      <div className="section-title">
+        <span><span className="eyebrow">Performance</span><h2>Query telemetry</h2></span>
+        {comparison && (
+          <span className={`badge ${comparison.exactMatch ? 'ok' : 'bad'}`}>
+            {comparison.exactMatch ? '✓ Exact parity' : '✗ Mismatch'}
+          </span>
+        )}
       </div>
 
-      <div className="stats-grid">
-        <div className="stat-box highlight">
-          <div className="stat-label">Grid Spatial Index</div>
-          <div className="stat-value">{gridStats.durationMs.toFixed(4)} ms</div>
-          <div className="stat-sub">
-            Checked <strong>{gridStats.cellsChecked}</strong> cells ({gridStats.ringsExpanded} rings)
-          </div>
-          <div className="stat-sub">
-            Evaluated <strong>{gridStats.candidatesEvaluated}</strong> / {gridStats.totalDrivers} ({scannedPct}%)
-          </div>
+      {comparison?.speedup && (
+        <div className="speedup">
+          <b>{comparison.speedup}×</b>
+          <span>faster than scanning every driver</span>
         </div>
+      )}
 
+      <div className="race" aria-label="Latency comparison">
+        <div className="race-row">
+          <span>Grid index</span>
+          <div className="bar"><i className="grid" style={{ width: `${linearStats ? gridWidth : 100}%` }} /></div>
+          <b>{fmtMs(gridStats.durationMs)}</b>
+        </div>
         {linearStats && (
-          <div className="stat-box">
-            <div className="stat-label">Linear Scan (Naive)</div>
-            <div className="stat-value">{linearStats.durationMs.toFixed(4)} ms</div>
-            <div className="stat-sub">
-              Scanned all <strong>{linearStats.candidatesEvaluated}</strong> drivers
-            </div>
-            <div className="stat-sub">
-              Speedup: <strong>{comparison?.speedup ? `${comparison.speedup}x` : 'N/A'}</strong>
-            </div>
+          <div className="race-row">
+            <span>Linear scan</span>
+            <div className="bar"><i className="linear" style={{ width: '100%' }} /></div>
+            <b>{fmtMs(linearStats.durationMs)}</b>
           </div>
         )}
       </div>
 
-      <div className="driver-meta">
-        Pickup Cell: <strong>({cellCoords.cellX}, {cellCoords.cellY})</strong> at cellSize = {cellSize}
-      </div>
-    </div>
+      <dl className="kv">
+        <div><dt>Cells checked</dt><dd>{gridStats.cellsChecked} <small>({gridStats.ringsExpanded} rings)</small></dd></div>
+        <div><dt>Drivers examined</dt><dd>{fmtNum(gridStats.candidatesEvaluated)} <small>of {fmtNum(gridStats.totalDrivers)}</small></dd></div>
+        <div><dt>Fleet scanned</dt><dd>{pct.toFixed(2)}%</dd></div>
+        <div><dt>Pickup cell</dt><dd>({cellCoords.cellX}, {cellCoords.cellY}) <small>size {cellSize}</small></dd></div>
+      </dl>
+    </section>
   );
 }

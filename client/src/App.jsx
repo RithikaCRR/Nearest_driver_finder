@@ -1,375 +1,363 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CityGridMap from './components/CityGridMap.jsx';
+import ControlPanel from './components/ControlPanel.jsx';
 import QueryTelemetryCard from './components/QueryTelemetryCard.jsx';
 import MatchedDriversList from './components/MatchedDriversList.jsx';
 import BenchmarkPanel from './components/BenchmarkPanel.jsx';
+import { api } from './api.js';
+import { clamp, downloadFile, matchesToCsv } from './utils.js';
+
+const START_PICKUP = { x: 48, y: 52 };
+
+function readTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+}
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('dispatch');
+  const [theme, setTheme] = useState(readTheme);
+  const [tab, setTab] = useState('dispatch');
   const [status, setStatus] = useState(null);
   const [drivers, setDrivers] = useState([]);
-  const [pickup, setPickup] = useState({ x: 48, y: 52 });
+  const [benchmark, setBenchmark] = useState(null);
+
+  // Query inputs. Any change re-runs the match automatically (debounced).
+  const [pickup, setPickup] = useState(START_PICKUP);
   const [k, setK] = useState(5);
   const [vehicleType, setVehicleType] = useState('');
   const [availableOnly, setAvailableOnly] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+
   const [matchResult, setMatchResult] = useState(null);
-  const [benchmark, setBenchmark] = useState(null);
+  const [matching, setMatching] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [hoveredId, setHoveredId] = useState(null);
+  const [mapMode, setMapMode] = useState('pickup');
+  const [toasts, setToasts] = useState([]);
 
-  const [seedCount, setSeedCount] = useState(5000);
-  const [seedCellSize, setSeedCellSize] = useState(5);
-  const [seedDist, setSeedDist] = useState('uniform');
-
+  const [seed, setSeed] = useState({ count: 5000, cellSize: 5, distribution: 'uniform' });
+  const [reseeding, setReseeding] = useState(false);
   const [newDriver, setNewDriver] = useState({ name: '', x: 50, y: 50, vehicleType: 'bike' });
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
 
-  const loadFleet = useCallback(async () => {
-    const res = await fetch('/api/drivers?limit=5000');
-    if (!res.ok) throw new Error('Failed to load drivers');
-    const data = await res.json();
-    setDrivers(data.drivers);
-    setStatus(data.status);
-    setSeedCount(data.status.totalDrivers);
-    setSeedCellSize(data.status.cellSize);
-    setSeedDist(data.status.distribution);
+  const bounds = status?.bounds ?? 100;
+
+  // ---------- toasts ----------
+  const toast = useCallback((message, type = 'info') => {
+    const id = Math.random().toString(36).slice(2);
+    setToasts((t) => [...t.slice(-3), { id, message, type }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), type === 'error' ? 6000 : 3200);
   }, []);
 
-  const runMatch = useCallback(
-    async (targetX = pickup.x, targetY = pickup.y) => {
-      setError('');
-      const res = await fetch('/api/match', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          x: Number(targetX),
-          y: Number(targetY),
-          k: Number(k),
-          availableOnly,
-          vehicleType: vehicleType || null,
-          compareWithLinear: true,
-          includeVisitedCells: true,
-        }),
+  // ---------- theme ----------
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try {
+      localStorage.setItem('sr-theme', next);
+    } catch {
+      /* storage may be unavailable */
+    }
+    setTheme(next);
+  };
+
+  // ---------- data loading ----------
+  const loadFleet = useCallback(async ({ syncSeed = false } = {}) => {
+    const data = await api.listDrivers();
+    setDrivers(data.drivers);
+    setStatus(data.status);
+    if (syncSeed) {
+      setSeed({
+        count: data.status.totalDrivers,
+        cellSize: data.status.cellSize,
+        distribution: data.status.distribution,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Match query failed');
-      setMatchResult(data);
-    },
-    [pickup.x, pickup.y, k, availableOnly, vehicleType]
-  );
+    }
+    return data;
+  }, []);
 
   useEffect(() => {
     (async () => {
       try {
-        await loadFleet();
-        await runMatch(48, 52);
-        const bRes = await fetch('/api/benchmark');
-        if (bRes.ok) setBenchmark(await bRes.json());
+        await loadFleet({ syncSeed: true });
+        setReady(true);
       } catch (err) {
-        setError(err.message);
+        toast(err.message, 'error');
+      }
+      try {
+        setBenchmark(await api.benchmark());
+      } catch {
+        /* benchmark report is optional */
       }
     })();
-  }, []);
+  }, [loadFleet, toast]);
 
-  const handlePickLocation = async (x, y) => {
+  // ---------- matching (debounced, latest request wins) ----------
+  const reqId = useRef(0);
+  useEffect(() => {
+    if (!ready) return undefined;
+    reqId.current += 1;
+    const id = reqId.current;
+    const kk = Number(k);
+    if (!Number.isInteger(kk) || kk < 1 || kk > 100 || !Number.isFinite(pickup.x) || !Number.isFinite(pickup.y)) {
+      setMatching(false);
+      return undefined;
+    }
+    setMatching(true);
+    const timer = setTimeout(async () => {
+      try {
+        const data = await api.match({
+          x: pickup.x,
+          y: pickup.y,
+          k: kk,
+          availableOnly,
+          vehicleType: vehicleType || null,
+          compareWithLinear: true,
+          includeVisitedCells: true,
+        });
+        if (id !== reqId.current) return;
+        setMatchResult(data);
+        setMatching(false);
+      } catch (err) {
+        if (id !== reqId.current) return;
+        setMatching(false);
+        toast(err.message, 'error');
+      }
+    }, 110);
+    return () => clearTimeout(timer);
+  }, [ready, pickup.x, pickup.y, k, vehicleType, availableOnly, refresh, toast]);
+
+  // ---------- handlers ----------
+  const setPickupClamped = useCallback((x, y) => setPickup({ x: clamp(x, 0, bounds), y: clamp(y, 0, bounds) }), [bounds]);
+
+  const handleMapPick = async (x, y) => {
+    if (mapMode === 'driver') {
+      await addDriver({ ...newDriver, x, y });
+      return;
+    }
+    setPickupClamped(x, y);
+  };
+
+  const handlePickupSubmit = (x, y) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      toast('Enter valid pickup coordinates.', 'error');
+      return;
+    }
+    const cx = clamp(x, 0, bounds);
+    const cy = clamp(y, 0, bounds);
+    setPickup({ x: cx, y: cy });
+    setRefresh((n) => n + 1);
+  };
+
+  const handleRandom = () => {
+    const x = Math.round(Math.random() * bounds * 100) / 100;
+    const y = Math.round(Math.random() * bounds * 100) / 100;
     setPickup({ x, y });
-    try {
-      await runMatch(x, y);
-    } catch (err) {
-      setError(err.message);
-    }
-  };
-
-  const handleMatchSubmit = async (e) => {
-    e.preventDefault();
-    try {
-      await runMatch(pickup.x, pickup.y);
-    } catch (err) {
-      setError(err.message);
-    }
-  };
-
-  const handleRandomPickup = async () => {
-    const bounds = status?.bounds ?? 100;
-    const rx = Math.round(Math.random() * bounds * 100) / 100;
-    const ry = Math.round(Math.random() * bounds * 100) / 100;
-    await handlePickLocation(rx, ry);
   };
 
   const handleReseed = async (e) => {
     e.preventDefault();
-    setLoading(true);
-    setError('');
+    setReseeding(true);
     try {
-      const res = await fetch('/api/drivers/seed', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          count: Number(seedCount),
-          cellSize: Number(seedCellSize),
-          distribution: seedDist,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to reseed');
-      await loadFleet();
-      await runMatch(pickup.x, pickup.y);
+      await api.seed({ count: Number(seed.count), cellSize: Number(seed.cellSize), distribution: seed.distribution });
+      await loadFleet({ syncSeed: true });
+      setRefresh((n) => n + 1);
+      toast(`Rebuilt grid with ${Number(seed.count).toLocaleString()} drivers.`, 'success');
     } catch (err) {
-      setError(err.message);
+      toast(err.message, 'error');
     } finally {
-      setLoading(false);
+      setReseeding(false);
     }
   };
 
-  const handleToggleAvailability = async (driverId, available) => {
+  const handleToggleAvailability = async (id, available) => {
     try {
-      const res = await fetch(`/api/drivers/${encodeURIComponent(driverId)}/availability`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ available }),
-      });
-      if (!res.ok) throw new Error('Failed to update availability');
-      await loadFleet();
-      await runMatch(pickup.x, pickup.y);
+      await api.setAvailability(id, available);
+      // Update locally instead of re-downloading the whole fleet.
+      setDrivers((ds) => ds.map((d) => (d.id === id ? { ...d, available } : d)));
+      setStatus((s) => (s ? { ...s, availableDrivers: s.availableDrivers + (available ? 1 : -1) } : s));
+      setRefresh((n) => n + 1);
+      toast(available ? 'Driver set available.' : 'Driver set busy.', 'success');
     } catch (err) {
-      setError(err.message);
+      toast(err.message, 'error');
     }
   };
 
-  const handleAddDriver = async (e) => {
+  const handleResetBusy = async () => {
+    try {
+      const { resetCount } = await api.resetAvailability();
+      await loadFleet();
+      setRefresh((n) => n + 1);
+      toast(resetCount ? `Reset ${resetCount.toLocaleString()} busy drivers to available.` : 'No busy drivers to reset.', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+
+  const handleRemove = async (driver) => {
+    try {
+      await api.removeDriver(driver.id);
+      await loadFleet();
+      setRefresh((n) => n + 1);
+      toast(`Removed ${driver.name}.`, 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+
+  async function addDriver(d) {
+    const x = Number(d.x);
+    const y = Number(d.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      toast('Driver X and Y must be numbers.', 'error');
+      return;
+    }
+    try {
+      await api.addDriver({
+        name: d.name || undefined,
+        x: clamp(x, 0, bounds),
+        y: clamp(y, 0, bounds),
+        vehicleType: d.vehicleType,
+        available: true,
+      });
+      setNewDriver((n) => ({ ...n, name: '' }));
+      await loadFleet();
+      setRefresh((n) => n + 1);
+      toast(`Added ${d.name || 'driver'} at (${x.toFixed(1)}, ${y.toFixed(1)}).`, 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  const handleAddDriver = (e) => {
     e.preventDefault();
-    setError('');
+    addDriver(newDriver);
+  };
+
+  const handleExportCsv = () => {
+    if (!matchResult?.matches?.length) return;
+    downloadFile(`nearest-drivers-${pickup.x}-${pickup.y}.csv`, matchesToCsv(matchResult.matches), 'text/csv');
+  };
+
+  const handleCopy = async () => {
+    if (!matchResult?.matches?.length) return;
     try {
-      const res = await fetch('/api/drivers', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: newDriver.name || undefined,
-          x: Number(newDriver.x),
-          y: Number(newDriver.y),
-          vehicleType: newDriver.vehicleType,
-          available: true,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to add driver');
-      setNewDriver({ ...newDriver, name: '' });
-      await loadFleet();
-      await runMatch(pickup.x, pickup.y);
-    } catch (err) {
-      setError(err.message);
+      await navigator.clipboard.writeText(JSON.stringify({ query: matchResult.query, matches: matchResult.matches }, null, 2));
+      toast('Results copied as JSON.', 'success');
+    } catch {
+      toast('Copy is blocked by the browser.', 'error');
     }
   };
+
+  const stats = useMemo(() => {
+    const total = status?.totalDrivers ?? 0;
+    const available = status?.availableDrivers ?? 0;
+    return { total, available, busy: Math.max(0, total - available) };
+  }, [status]);
 
   return (
     <div className="app-shell">
+      <a className="skip" href="#main">Skip to content</a>
+
       <header className="topbar">
         <div className="brand">
-          <h1>NearestPlaceFinder — Rapido/Uber Ride Dispatch</h1>
-          <p>Grid-based spatial index vs. naive linear scan across simulated city drivers</p>
+          <div className="brand-mark" aria-hidden="true">SR</div>
+          <div>
+            <h1>SmartRide <span>Dispatch Console</span></h1>
+            <p>Nearest-driver matching on a spatial grid index</p>
+          </div>
         </div>
 
-        <div className="topbar-right">
+        <nav className="topbar-right" aria-label="Views">
           {status && (
-            <span className="pill">
-              {status.totalDrivers.toLocaleString()} drivers • cellSize={status.cellSize} •{' '}
-              {status.nonEmptyCells} cells • {status.distribution}
+            <span className="pill" title="Grid configuration">
+              <i className="live" aria-hidden="true" />
+              {status.nonEmptyCells} cells · size {status.cellSize} · <span className="cap">{status.distribution}</span>
             </span>
           )}
-          <div className="tab-group">
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === 'dispatch' ? 'active' : ''}`}
-              onClick={() => setActiveTab('dispatch')}
-            >
-              Live Dispatch
+          <div className="seg" role="tablist" aria-label="View">
+            <button type="button" role="tab" aria-selected={tab === 'dispatch'} className={tab === 'dispatch' ? 'on' : ''} onClick={() => setTab('dispatch')}>
+              Live dispatch
             </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === 'benchmarks' ? 'active' : ''}`}
-              onClick={() => setActiveTab('benchmarks')}
-            >
+            <button type="button" role="tab" aria-selected={tab === 'benchmarks'} className={tab === 'benchmarks' ? 'on' : ''} onClick={() => setTab('benchmarks')}>
               Benchmarks
             </button>
           </div>
-        </div>
+          <button type="button" className="icon-btn theme-btn" onClick={toggleTheme} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`} title="Toggle theme">
+            {theme === 'dark' ? (
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></svg>
+            ) : (
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" /></svg>
+            )}
+          </button>
+        </nav>
       </header>
 
-      {error && <div className="error-banner">{error}</div>}
-
-      {activeTab === 'benchmarks' ? (
-        <BenchmarkPanel benchmark={benchmark} />
-      ) : (
-        <div className="layout-grid">
-          <aside>
-            <form className="card" onSubmit={handleMatchSubmit}>
-              <h2>Ride Request</h2>
-              <div className="form-row">
-                <div className="field">
-                  <label>Pickup X</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={pickup.x}
-                    onChange={(e) => setPickup({ ...pickup, x: e.target.value })}
-                  />
-                </div>
-                <div className="field">
-                  <label>Pickup Y</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={pickup.y}
-                    onChange={(e) => setPickup({ ...pickup, y: e.target.value })}
-                  />
-                </div>
-              </div>
-
-              <div className="form-row">
-                <div className="field">
-                  <label>Nearest k</label>
-                  <input
-                    type="number"
-                    min="1"
-                    max="25"
-                    value={k}
-                    onChange={(e) => setK(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label>Vehicle Type</label>
-                  <select value={vehicleType} onChange={(e) => setVehicleType(e.target.value)}>
-                    <option value="">All Vehicles</option>
-                    <option value="bike">Bike</option>
-                    <option value="auto">Auto</option>
-                    <option value="cab">Cab</option>
-                  </select>
-                </div>
-              </div>
-
-              <label className="checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={availableOnly}
-                  onChange={(e) => setAvailableOnly(e.target.checked)}
-                />
-                Available drivers only
-              </label>
-
-              <div className="btn-row">
-                <button type="submit" className="btn btn-primary">
-                  Find Drivers
-                </button>
-                <button type="button" className="btn btn-secondary" onClick={handleRandomPickup}>
-                  Random
-                </button>
-              </div>
-            </form>
-
-            <form className="card" onSubmit={handleReseed}>
-              <h2>Grid &amp; Fleet Simulator</h2>
-              <div className="field">
-                <label>Fleet Size</label>
-                <select value={seedCount} onChange={(e) => setSeedCount(Number(e.target.value))}>
-                  <option value={1000}>1,000 drivers</option>
-                  <option value={5000}>5,000 drivers</option>
-                  <option value={20000}>20,000 drivers</option>
-                </select>
-              </div>
-
-              <div className="form-row">
-                <div className="field">
-                  <label>Cell Size</label>
-                  <select
-                    value={seedCellSize}
-                    onChange={(e) => setSeedCellSize(Number(e.target.value))}
-                  >
-                    <option value={2}>2 units</option>
-                    <option value={5}>5 units</option>
-                    <option value={10}>10 units</option>
-                    <option value={25}>25 units</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <label>Distribution</label>
-                  <select value={seedDist} onChange={(e) => setSeedDist(e.target.value)}>
-                    <option value="uniform">Uniform</option>
-                    <option value="clustered">Clustered</option>
-                  </select>
-                </div>
-              </div>
-
-              <button type="submit" className="btn btn-secondary" style={{ width: '100%' }} disabled={loading}>
-                {loading ? 'Updating Fleet...' : 'Rebuild Grid Index'}
-              </button>
-            </form>
-
-            <form className="card" onSubmit={handleAddDriver}>
-              <h2>Add Live Driver</h2>
-              <div className="field">
-                <label>Driver Name (optional)</label>
-                <input
-                  type="text"
-                  placeholder="e.g. Ravi K."
-                  value={newDriver.name}
-                  onChange={(e) => setNewDriver({ ...newDriver, name: e.target.value })}
-                />
-              </div>
-              <div className="form-row">
-                <div className="field">
-                  <label>X</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={newDriver.x}
-                    onChange={(e) => setNewDriver({ ...newDriver, x: e.target.value })}
-                  />
-                </div>
-                <div className="field">
-                  <label>Y</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={newDriver.y}
-                    onChange={(e) => setNewDriver({ ...newDriver, y: e.target.value })}
-                  />
-                </div>
-              </div>
-              <div className="field">
-                <label>Vehicle</label>
-                <select
-                  value={newDriver.vehicleType}
-                  onChange={(e) => setNewDriver({ ...newDriver, vehicleType: e.target.value })}
-                >
-                  <option value="bike">Bike</option>
-                  <option value="auto">Auto</option>
-                  <option value="cab">Cab</option>
-                </select>
-              </div>
-              <button type="submit" className="btn btn-secondary" style={{ width: '100%' }}>
-                Insert into Grid (O(1))
-              </button>
-            </form>
-          </aside>
-
-          <main className="main-col">
-            <CityGridMap
-              bounds={status?.bounds ?? 100}
-              cellSize={status?.cellSize ?? 5}
-              drivers={drivers}
-              pickup={{ x: Number(pickup.x), y: Number(pickup.y) }}
-              matchResult={matchResult}
-              onPickLocation={handlePickLocation}
+      <main id="main">
+        {tab === 'benchmarks' ? (
+          <BenchmarkPanel benchmark={benchmark} />
+        ) : (
+          <div className="layout">
+            <ControlPanel
+              bounds={bounds}
+              pickup={pickup}
+              onPickupSubmit={handlePickupSubmit}
+              onRandom={handleRandom}
+              k={k}
+              setK={setK}
+              vehicleType={vehicleType}
+              setVehicleType={setVehicleType}
+              availableOnly={availableOnly}
+              setAvailableOnly={setAvailableOnly}
+              matching={matching}
+              seed={seed}
+              setSeed={setSeed}
+              onReseed={handleReseed}
+              reseeding={reseeding}
+              newDriver={newDriver}
+              setNewDriver={setNewDriver}
+              onAddDriver={handleAddDriver}
+              onResetBusy={handleResetBusy}
+              stats={stats}
             />
-            <div>
-              <QueryTelemetryCard matchResult={matchResult} />
-              <MatchedDriversList
-                matches={matchResult?.matches}
-                onToggleAvailability={handleToggleAvailability}
+
+            <div className="map-col">
+              <CityGridMap
+                bounds={bounds}
+                cellSize={status?.cellSize ?? 5}
+                drivers={drivers}
+                pickup={pickup}
+                matchResult={matchResult}
+                hoveredId={hoveredId}
+                onHoverDriver={setHoveredId}
+                mode={mapMode}
+                onModeChange={setMapMode}
+                onPick={handleMapPick}
+                theme={theme}
+                matching={matching}
               />
             </div>
-          </main>
-        </div>
-      )}
+
+            <div className="results-col">
+              <QueryTelemetryCard matchResult={matchResult} loading={!ready || matching} />
+              <MatchedDriversList
+                matches={matchResult?.matches}
+                loading={matching}
+                hoveredId={hoveredId}
+                onHover={setHoveredId}
+                onToggleAvailability={handleToggleAvailability}
+                onRemove={handleRemove}
+                onExportCsv={handleExportCsv}
+                onCopy={handleCopy}
+              />
+            </div>
+          </div>
+        )}
+      </main>
+
+      <div className="toasts" aria-live="polite" role="status">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.type}`}>{t.message}</div>
+        ))}
+      </div>
     </div>
   );
 }
