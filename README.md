@@ -5,7 +5,7 @@
 - **Cheruku Rithika** (`24311A05U6`)
 - **Suraj Peddi** (`24311A66E9`)
 
-![NearestPlaceFinder Live Dispatch UI](docs/screenshot.png)
+![NearestPlaceFinder Live Dispatch UI](screenshot.png)
 
 ## Problem Statement
 
