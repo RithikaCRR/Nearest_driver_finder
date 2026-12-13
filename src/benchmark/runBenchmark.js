@@ -1,55 +1,116 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
+
 import { GridSpatialIndex } from '../algorithm/gridIndex.js';
 import { LinearScanIndex } from '../algorithm/linearScan.js';
 import { generateSimulatedDrivers } from '../data/driverGenerator.js';
 
 function createQueryPoints(count, bounds, seed = 9001) {
   let state = seed >>> 0;
+
   const rand = () => {
     state = (state * 1664525 + 1013904223) >>> 0;
     return state / 4294967296;
   };
+
   const queries = new Array(count);
+
   for (let i = 0; i < count; i += 1) {
     queries[i] = {
       x: Math.round(rand() * bounds * 1000) / 1000,
       y: Math.round(rand() * bounds * 1000) / 1000,
     };
   }
+
   return queries;
 }
 
+function percentile(values, p) {
+  if (values.length === 0) return 0;
+
+  const sorted = [...values].sort((a, b) => a - b);
+  const position = (sorted.length - 1) * p;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+
+  if (lower === upper) return sorted[lower];
+
+  return (
+    sorted[lower] +
+    (sorted[upper] - sorted[lower]) * (position - lower)
+  );
+}
+
+function median(values) {
+  return percentile(values, 0.5);
+}
+
+function round(value, digits = 4) {
+  return Number(value.toFixed(digits));
+}
+
+function warmup(index, queries, k, options) {
+  const limit = Math.min(30, queries.length);
+
+  for (let i = 0; i < limit; i += 1) {
+    index.findKNearest(
+      queries[i].x,
+      queries[i].y,
+      k,
+      options
+    );
+  }
+}
+
 function measureQueries(index, queries, k, options) {
-  // Warmup pass for V8 JIT
-  const warmupLimit = Math.min(20, queries.length);
-  for (let i = 0; i < warmupLimit; i += 1) {
-    index.findKNearest(queries[i].x, queries[i].y, k, options);
+  const latencies = [];
+
+  let totalMs = 0;
+
+  // Measure individual query latency.
+  for (let i = 0; i < queries.length; i += 1) {
+    const q = queries[i];
+
+    const start = performance.now();
+
+    index.findKNearest(q.x, q.y, k, options);
+
+    const elapsed = performance.now() - start;
+
+    latencies.push(elapsed);
+    totalMs += elapsed;
   }
 
+  // Collect algorithm statistics separately.
   let totalCellsChecked = 0;
   let totalCandidates = 0;
   let totalRings = 0;
 
-  // Measure query latency using stats-free hot loop first, then collect telemetry
-  const startNs = process.hrtime.bigint();
   for (let i = 0; i < queries.length; i += 1) {
-    index.findKNearest(queries[i].x, queries[i].y, k, options);
-  }
-  const elapsedNs = process.hrtime.bigint() - startNs;
+    const q = queries[i];
 
-  for (let i = 0; i < queries.length; i += 1) {
-    const { stats } = index.findKNearestWithStats(queries[i].x, queries[i].y, k, options);
+    const { stats } = index.findKNearestWithStats(
+      q.x,
+      q.y,
+      k,
+      options
+    );
+
     totalCellsChecked += stats.cellsChecked;
     totalCandidates += stats.candidatesEvaluated;
     totalRings += stats.ringsExpanded;
   }
 
-  const totalMs = Number(elapsedNs) / 1e6;
   return {
     totalMs,
     avgMs: totalMs / queries.length,
+    medianMs: median(latencies),
+    p95Ms: percentile(latencies, 0.95),
+
+    latencies,
+
     avgCellsChecked: totalCellsChecked / queries.length,
     avgCandidatesEvaluated: totalCandidates / queries.length,
     avgRingsExpanded: totalRings / queries.length,
@@ -59,14 +120,53 @@ function measureQueries(index, queries, k, options) {
 function verifyParity(gridIndex, linearIndex, queries, k, options) {
   for (let i = 0; i < queries.length; i += 1) {
     const q = queries[i];
-    const g = gridIndex.findKNearest(q.x, q.y, k, options);
-    const l = linearIndex.findKNearest(q.x, q.y, k, options);
-    if (g.length !== l.length) return false;
-    for (let j = 0; j < g.length; j += 1) {
-      if (g[j].driver.id !== l[j].driver.id) return false;
+
+    const gridResults = gridIndex.findKNearest(
+      q.x,
+      q.y,
+      k,
+      options
+    );
+
+    const linearResults = linearIndex.findKNearest(
+      q.x,
+      q.y,
+      k,
+      options
+    );
+
+    if (gridResults.length !== linearResults.length) {
+      return false;
+    }
+
+    for (let j = 0; j < gridResults.length; j += 1) {
+      if (
+        gridResults[j].driver.id !==
+        linearResults[j].driver.id
+      ) {
+        return false;
+      }
     }
   }
+
   return true;
+}
+
+function buildIndex(IndexClass, drivers, cellSize) {
+  const index = IndexClass === GridSpatialIndex
+    ? new IndexClass(cellSize)
+    : new IndexClass();
+
+  const start = performance.now();
+
+  index.insertMany(drivers);
+
+  const buildTimeMs = performance.now() - start;
+
+  return {
+    index,
+    buildTimeMs,
+  };
 }
 
 export function runComparisonCase({
@@ -77,34 +177,145 @@ export function runComparisonCase({
   queryCount = 150,
   k = 5,
   availableOnly = true,
+  trials = 5,
 }) {
+  if (!Number.isInteger(driverCount) || driverCount <= 0) {
+    throw new Error('driverCount must be a positive integer');
+  }
+
+  if (!Number.isInteger(queryCount) || queryCount <= 0) {
+    throw new Error('queryCount must be a positive integer');
+  }
+
+  if (!Number.isInteger(trials) || trials <= 0) {
+    throw new Error('trials must be a positive integer');
+  }
+
+  if (!Number.isInteger(k) || k <= 0) {
+    throw new Error('k must be a positive integer');
+  }
+
   const drivers = generateSimulatedDrivers({
     count: driverCount,
     bounds,
     distribution,
     seed: 2026 + driverCount,
   });
-  const queries = createQueryPoints(queryCount, bounds, 9001 + driverCount);
+
+  const queries = createQueryPoints(
+    queryCount,
+    bounds,
+    9001 + driverCount
+  );
+
   const options = { availableOnly };
 
-  const grid = new GridSpatialIndex(cellSize);
-  const linear = new LinearScanIndex();
-  grid.insertMany(drivers);
-  linear.insertMany(drivers);
+  const gridBuild = buildIndex(
+    GridSpatialIndex,
+    drivers,
+    cellSize
+  );
 
-  const exactMatch = verifyParity(grid, linear, queries, k, options);
+  const linearBuild = buildIndex(
+    LinearScanIndex,
+    drivers,
+    cellSize
+  );
+
+  const grid = gridBuild.index;
+  const linear = linearBuild.index;
+
+  const exactMatch = verifyParity(
+    grid,
+    linear,
+    queries,
+    k,
+    options
+  );
+
   if (!exactMatch) {
     throw new Error(
-      `Parity check failed for driverCount=${driverCount}, cellSize=${cellSize}, distribution=${distribution}`
+      `Parity check failed for driverCount=${driverCount}, ` +
+      `cellSize=${cellSize}, distribution=${distribution}`
     );
   }
 
-  const linearMetrics = measureQueries(linear, queries, k, options);
-  const gridMetrics = measureQueries(grid, queries, k, options);
+  warmup(grid, queries, k, options);
+  warmup(linear, queries, k, options);
 
-  const speedup = linearMetrics.avgMs / gridMetrics.avgMs;
-  const latencyReductionPct =
-    ((linearMetrics.avgMs - gridMetrics.avgMs) / linearMetrics.avgMs) * 100;
+  const gridTrials = [];
+  const linearTrials = [];
+
+  const allGridLatencies = [];
+  const allLinearLatencies = [];
+
+  // Alternate execution order to reduce order-related bias.
+  for (let trial = 0; trial < trials; trial += 1) {
+    let gridMetrics;
+    let linearMetrics;
+
+    if (trial % 2 === 0) {
+      linearMetrics = measureQueries(
+        linear,
+        queries,
+        k,
+        options
+      );
+
+      gridMetrics = measureQueries(
+        grid,
+        queries,
+        k,
+        options
+      );
+    } else {
+      gridMetrics = measureQueries(
+        grid,
+        queries,
+        k,
+        options
+      );
+
+      linearMetrics = measureQueries(
+        linear,
+        queries,
+        k,
+        options
+      );
+    }
+
+    gridTrials.push(gridMetrics);
+    linearTrials.push(linearMetrics);
+
+    allGridLatencies.push(...gridMetrics.latencies);
+    allLinearLatencies.push(...linearMetrics.latencies);
+  }
+
+  const linearAvgMs = median(
+    linearTrials.map((trial) => trial.avgMs)
+  );
+
+  const gridAvgMs = median(
+    gridTrials.map((trial) => trial.avgMs)
+  );
+
+  const speedup = gridAvgMs > 0
+    ? linearAvgMs / gridAvgMs
+    : 0;
+
+  const latencyReductionPct = linearAvgMs > 0
+    ? ((linearAvgMs - gridAvgMs) / linearAvgMs) * 100
+    : 0;
+
+  const linearMedianMs = median(allLinearLatencies);
+  const gridMedianMs = median(allGridLatencies);
+
+  const linearP95Ms = percentile(allLinearLatencies, 0.95);
+  const gridP95Ms = percentile(allGridLatencies, 0.95);
+
+  const average = (items, key) =>
+    items.reduce((sum, item) => sum + item[key], 0) /
+    items.length;
 
   return {
     driverCount,
@@ -112,24 +323,58 @@ export function runComparisonCase({
     distribution,
     queryCount,
     k,
+    trials,
+
     nonEmptyCells: grid.nonEmptyCellCount,
-    linearAvgMs: Number(linearMetrics.avgMs.toFixed(4)),
-    gridAvgMs: Number(gridMetrics.avgMs.toFixed(4)),
-    speedup: Number(speedup.toFixed(2)),
-    latencyReductionPct: Number(latencyReductionPct.toFixed(2)),
-    linearAvgEvaluated: Number(linearMetrics.avgCandidatesEvaluated.toFixed(1)),
-    gridAvgEvaluated: Number(gridMetrics.avgCandidatesEvaluated.toFixed(1)),
-    gridAvgCellsChecked: Number(gridMetrics.avgCellsChecked.toFixed(2)),
-    gridAvgRingsExpanded: Number(gridMetrics.avgRingsExpanded.toFixed(2)),
+
+    // Existing fields retained for frontend compatibility.
+    linearAvgMs: round(linearAvgMs),
+    gridAvgMs: round(gridAvgMs),
+
+    speedup: round(speedup, 2),
+    latencyReductionPct: round(latencyReductionPct, 2),
+
+    linearAvgEvaluated: round(
+      average(linearTrials, 'avgCandidatesEvaluated'),
+      1
+    ),
+
+    gridAvgEvaluated: round(
+      average(gridTrials, 'avgCandidatesEvaluated'),
+      1
+    ),
+
+    gridAvgCellsChecked: round(
+      average(gridTrials, 'avgCellsChecked'),
+      2
+    ),
+
+    gridAvgRingsExpanded: round(
+      average(gridTrials, 'avgRingsExpanded'),
+      2
+    ),
+
+    // New latency measurements.
+    linearMedianMs: round(linearMedianMs, 6),
+    gridMedianMs: round(gridMedianMs, 6),
+
+    linearP95Ms: round(linearP95Ms, 6),
+    gridP95Ms: round(gridP95Ms, 6),
+
+    // Index construction measurements.
+    linearBuildMs: round(linearBuild.buildTimeMs, 4),
+    gridBuildMs: round(gridBuild.buildTimeMs, 4),
+
     exactMatch,
   };
 }
 
 export function runFullBenchmarkSuite({
-  scalingCounts = [1000, 5000, 20000],
+  scalingCounts = [1000, 5000, 10000, 20000, 50000],
   cellSizes = [1, 2, 5, 10, 25, 50],
   queryCount = 150,
   k = 5,
+  trials = 5,
 } = {}) {
   const scaling = scalingCounts.map((driverCount) =>
     runComparisonCase({
@@ -138,6 +383,7 @@ export function runFullBenchmarkSuite({
       distribution: 'uniform',
       queryCount,
       k,
+      trials,
     })
   );
 
@@ -148,22 +394,33 @@ export function runFullBenchmarkSuite({
       distribution: 'uniform',
       queryCount,
       k,
+      trials,
     })
   );
 
-  const distributions = ['uniform', 'clustered'].map((distribution) =>
-    runComparisonCase({
-      driverCount: 5000,
-      cellSize: 5,
-      distribution,
-      queryCount,
-      k,
-    })
+  const distributions = ['uniform', 'clustered'].map(
+    (distribution) =>
+      runComparisonCase({
+        driverCount: 5000,
+        cellSize: 5,
+        distribution,
+        queryCount,
+        k,
+        trials,
+      })
   );
 
   return {
     generatedAt: new Date().toISOString(),
-    config: { bounds: 100, k, queryCount, availableOnly: true },
+
+    config: {
+      bounds: 100,
+      k,
+      queryCount,
+      trials,
+      availableOnly: true,
+    },
+
     scaling,
     cellSizeTradeoff,
     distributions,
@@ -171,57 +428,77 @@ export function runFullBenchmarkSuite({
 }
 
 async function main() {
+  console.log('\nRunning benchmark suite...');
+  console.log('Trials: 5 | Queries per trial: 150');
+
   const results = runFullBenchmarkSuite();
 
-  console.log('\n=== 1. Scaling Benchmark (cellSize=5, uniform [0,100]^2, k=5, 150 queries) ===');
+  console.log('\n=== 1. Scaling Benchmark ===');
+
   console.table(
     results.scaling.map((r) => ({
       Drivers: r.driverCount,
-      'Linear (ms)': r.linearAvgMs,
-      'Grid (ms)': r.gridAvgMs,
+      'Linear Avg (ms)': r.linearAvgMs,
+      'Grid Avg (ms)': r.gridAvgMs,
       Speedup: `${r.speedup}x`,
-      'Reduction (%)': `${r.latencyReductionPct}%`,
-      'Linear Scanned': r.linearAvgEvaluated,
-      'Grid Scanned': r.gridAvgEvaluated,
-      'Cells Checked': r.gridAvgCellsChecked,
-      Parity: r.exactMatch ? '100%' : 'MISMATCH',
+      'Grid P95 (ms)': r.gridP95Ms,
+      'Linear P95 (ms)': r.linearP95Ms,
+      'Grid Build (ms)': r.gridBuildMs,
+      'Linear Build (ms)': r.linearBuildMs,
+      Parity: r.exactMatch ? 'PASS' : 'FAIL',
     }))
   );
 
-  console.log('\n=== 2. Cell Size Trade-Off (5,000 drivers, uniform, k=5) ===');
+  console.log('\n=== 2. Cell Size Trade-Off ===');
+
   console.table(
     results.cellSizeTradeoff.map((r) => ({
       'Cell Size': r.cellSize,
       'Non-Empty Cells': r.nonEmptyCells,
-      'Grid (ms)': r.gridAvgMs,
-      Speedup: `${r.speedup}x`,
+      'Grid Avg (ms)': r.gridAvgMs,
+      'Speedup': `${r.speedup}x`,
       'Grid Scanned': r.gridAvgEvaluated,
       'Cells Checked': r.gridAvgCellsChecked,
       'Avg Rings': r.gridAvgRingsExpanded,
     }))
   );
 
-  console.log('\n=== 3. Distribution Comparison (5,000 drivers, cellSize=5, k=5) ===');
+  console.log('\n=== 3. Distribution Comparison ===');
+
   console.table(
     results.distributions.map((r) => ({
       Distribution: r.distribution,
-      'Non-Empty Cells': r.nonEmptyCells,
-      'Linear (ms)': r.linearAvgMs,
-      'Grid (ms)': r.gridAvgMs,
+      'Linear Avg (ms)': r.linearAvgMs,
+      'Grid Avg (ms)': r.gridAvgMs,
       Speedup: `${r.speedup}x`,
+      'Grid P95 (ms)': r.gridP95Ms,
       'Grid Scanned': r.gridAvgEvaluated,
       'Cells Checked': r.gridAvgCellsChecked,
     }))
   );
 
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const outPath = path.resolve(__dirname, 'benchmark-results.json');
-  await fs.writeFile(outPath, JSON.stringify(results, null, 2), 'utf8');
+  const __dirname = path.dirname(
+    fileURLToPath(import.meta.url)
+  );
+
+  const outPath = path.resolve(
+    __dirname,
+    'benchmark-results.json'
+  );
+
+  await fs.writeFile(
+    outPath,
+    JSON.stringify(results, null, 2),
+    'utf8'
+  );
+
   console.log(`\nSaved benchmark results to ${outPath}`);
+  console.log('\nBenchmark completed successfully.');
 }
 
 const isEntrypoint =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isEntrypoint) {
   main().catch((err) => {
