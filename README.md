@@ -139,3 +139,28 @@ npm start
 ```
 
 For frontend hot-reload during development, run `npm start` in one terminal and `npm --prefix client run dev` in another (Vite proxies `/api` to `localhost:3001`).
+
+## Deployment (Render)
+
+The Express server serves the built `client/dist` bundle and listens on `process.env.PORT`, so the whole app (API + UI) deploys as a single Render **Web Service**. The repo already includes [render.yaml](render.yaml), so you can follow steps  below.
+Manual Web Service
+
+1. In the Render dashboard, click **New +** → **Web Service** and select your GitHub repo.
+2. Fill in the settings:
+
+| Setting | Value |
+|---|---|
+| Runtime | `Node` |
+| Branch | `main` |
+| Build Command | `npm install && npm run build:all` |
+| Start Command | `npm start` |
+| Instance Type | `Free` |
+
+3. Click **Create Web Service**. No environment variables are required; Render sets `PORT` automatically.
+
+### Notes
+
+- **Cold starts:** on the free plan the service sleeps after about 15 minutes of inactivity, so the first request afterwards can take 30 to 60 seconds. Open the URL a minute before a demo.
+- **Data persistence:** on first start the server generates 5,000 drivers into `data/drivers.json`. Render's free plan has an ephemeral filesystem, so changes you make through the UI reset when the service restarts or redeploys. If the file can't be written, the app falls back to in-memory data automatically.
+- **Health check:** set the service's Health Check Path to `/api/health` if you want Render to monitor it.
+- **Auto-deploy:** every push to the connected branch triggers a new deploy.
